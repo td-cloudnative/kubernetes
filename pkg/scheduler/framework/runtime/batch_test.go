@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	compbasemetrics "k8s.io/component-base/metrics"
@@ -925,6 +926,58 @@ func TestBatchRescoreChain(t *testing.T) {
 	assertHistogramCount(t, metrics.BatchRescoreDuration.Name, metrics.BatchRescoreDuration.WithLabelValues(profile), 2)
 }
 
+func TestBatchRescoreTieBreak(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	const tiedScore = 50
+	scorePl := &configurableScorePlugin{score: tiedScore}
+	testFwk, lister, err := newBatchTestFramework(ctx, scorePl, nil)
+	if err != nil {
+		t.Fatalf("Failed to create framework: %v", err)
+	}
+
+	sig := fwk.PodSignature("sig")
+	batch := newOpportunisticBatch(testFwk, false, time.Minute)
+
+	// Seed cached nodes with Randomizer=1 so this catches both leaving the
+	// rescored node at 0 (n3 is starved after n1 and n2 are popped) and
+	// re-rolling only the rescored or zero-valued nodes (n3 always wins).
+	otherNodes := framework.NewSortedScoredNodes([]fwk.NodePluginScores{
+		{Name: "n1", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
+		{Name: "n2", RawScores: []fwk.PluginScore{{Name: "configurableScore", Score: tiedScore}}, Randomizer: 1},
+	})
+	batch.StoreScheduleResults(ctx, sig, "", "n3", otherNodes, 1)
+
+	for _, name := range []string{"n1", "n2", "n3"} {
+		ni := framework.NewNodeInfo()
+		ni.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name)}})
+		lister.nodes = append(lister.nodes, ni)
+	}
+
+	seen := sets.New[string]()
+	// Probability of missing any of 3 equally likely nodes in 100 cycles is at most 3*(2/3)^100.
+	for cycle := int64(2); cycle <= 101; cycle++ {
+		pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: fmt.Sprintf("pod%d", cycle),
+			UID:  types.UID(nonBlockingPodID(fmt.Sprintf("%d", cycle))),
+		}}
+		hint := batch.GetNodeHint(ctx, pod, sig, framework.NewCycleState(), cycle)
+		if hint == "" {
+			t.Fatalf("cycle %d: expected non-empty hint", cycle)
+		}
+		seen.Insert(hint)
+		batch.StoreScheduleResults(ctx, sig, hint, hint, nil, cycle)
+		if seen.Len() == 3 {
+			break
+		}
+	}
+	if seen.Len() != 3 {
+		t.Errorf("expected all 3 tied nodes to be hinted across rescores, got %v", sets.List(seen))
+	}
+}
+
 // TestBatchMetricsOtherPaths covers the batch_attempts_total, batch_cache_flushed_total and
 // store_schedule_results_total series that TestBatchBasic and TestBatchRescore can't reach through the usual flow.
 func TestBatchMetricsOtherPaths(t *testing.T) {
@@ -1067,6 +1120,158 @@ func TestBatchSetDisabled(t *testing.T) {
 	batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
 	if hint := batch.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
 		t.Fatalf("expected hint %q after re-enabling, got %q", "n1", hint)
+	}
+}
+
+func TestBatchFlush(t *testing.T) {
+	t.Run("nil receiver is a no-op", func(t *testing.T) {
+		var nilBatch *OpportunisticBatch
+		nilBatch.flush()
+	})
+
+	t.Run("clears state and allows re-seeding", func(t *testing.T) {
+		_, ctx := ktesting.NewTestContext(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		resetBatchMetrics()
+
+		testFwk, lister, err := newBatchTestFramework(ctx, nil, nil)
+		if err != nil {
+			t.Fatalf("Failed to create framework: %v", err)
+		}
+
+		pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
+		pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
+		pod3 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod3", UID: types.UID(blockingPodID("3"))}}
+		n3Info := framework.NewNodeInfo(pod1)
+		n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
+		lister.nodes = nodeInfoLister{n3Info}
+
+		sig := fwk.PodSignature("sig")
+		batch := newOpportunisticBatch(testFwk, true, time.Minute)
+		state := framework.NewCycleState()
+
+		batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
+		if batch.stateEmpty() {
+			t.Fatal("expected populated batch state before flush")
+		}
+
+		batch.flush()
+		if !batch.stateEmpty() {
+			t.Fatal("expected empty batch state after flush")
+		}
+		if batch.IsDisabled() {
+			t.Fatal("expected flush to keep disabled=false")
+		}
+		if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "" {
+			t.Fatalf("expected empty hint after flush, got %q", hint)
+		}
+		assertBatchCounters(t, testFwk.ProfileName(), map[string]int{metrics.BatchAttemptNoHint: 1}, nil, 0)
+
+		// Batching remains usable after flush.
+		batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1"}), 2)
+		if hint := batch.GetNodeHint(ctx, pod3, sig, state, 2); hint != "n1" {
+			t.Fatalf("expected hint %q after re-seeding post-flush, got %q", "n1", hint)
+		}
+	})
+
+	t.Run("preserves disabled state", func(t *testing.T) {
+		batch := newOpportunisticBatch(nil, true, time.Minute)
+		batch.SetDisabled(true)
+		batch.flush()
+		if !batch.IsDisabled() {
+			t.Fatal("expected flush to keep disabled=true")
+		}
+	})
+}
+
+func TestBatchUncommittedHint(t *testing.T) {
+	sig := fwk.PodSignature("sig")
+
+	tests := []struct {
+		name            string
+		commitSecondPod bool
+		thirdPodCycle   int64
+		wantThirdHint   string
+		wantStateNil    bool
+		wantAttempts    map[string]int
+		wantFlushes     map[string]int
+	}{
+		{
+			name:            "uncommitted hint flushes batch in same cycle",
+			commitSecondPod: false,
+			thirdPodCycle:   1,
+			wantThirdHint:   "",
+			wantStateNil:    true,
+			wantAttempts:    map[string]int{metrics.BatchAttemptNoHint: 1},
+			wantFlushes:     map[string]int{metrics.BatchFlushPodSkipped: 1},
+		},
+		{
+			name:            "uncommitted hint flushes batch in next cycle",
+			commitSecondPod: false,
+			thirdPodCycle:   2,
+			wantThirdHint:   "",
+			wantStateNil:    true,
+			wantAttempts:    map[string]int{metrics.BatchAttemptNoHint: 1},
+			wantFlushes:     map[string]int{metrics.BatchFlushPodSkipped: 1},
+		},
+		{
+			name:            "committed hint clears pending flag for subsequent pod in same cycle",
+			commitSecondPod: true,
+			thirdPodCycle:   1,
+			wantThirdHint:   "n2",
+			wantStateNil:    false,
+			wantAttempts:    map[string]int{metrics.BatchAttemptHintUsed: 1},
+			wantFlushes:     nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			testFwk, lister, err := newBatchTestFramework(ctx, nil, nil)
+			if err != nil {
+				t.Fatalf("Failed to create framework: %v", err)
+			}
+
+			pod1 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", UID: types.UID(blockingPodID("1"))}}
+			pod2 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod2", UID: types.UID(blockingPodID("2"))}}
+			pod3 := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod3", UID: types.UID(blockingPodID("3"))}}
+
+			n3Info := framework.NewNodeInfo(pod1)
+			n3Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n3", UID: "n3"}})
+			n1Info := framework.NewNodeInfo(pod2)
+			n1Info.SetNode(&v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1", UID: "n1"}})
+			lister.nodes = nodeInfoLister{n3Info, n1Info}
+
+			batch := newOpportunisticBatch(testFwk, true /* GenericWorkload */, time.Minute)
+			state := framework.NewCycleState()
+
+			// Pod 1 seeds the batch on cycle 1.
+			batch.StoreScheduleResults(ctx, sig, "", "n3", newTestNodes([]string{"n1", "n2"}), 1)
+			resetBatchMetrics()
+
+			// Pod 2 pops "n1" in cycle 1.
+			if hint := batch.GetNodeHint(ctx, pod2, sig, state, 1); hint != "n1" {
+				t.Fatalf("pod2 hint = %q, want %q", hint, "n1")
+			}
+			if tt.commitSecondPod {
+				batch.StoreScheduleResults(ctx, sig, "n1", "n1", nil, 1)
+			}
+
+			// Pod 3 requests a hint in tt.thirdPodCycle.
+			if hint := batch.GetNodeHint(ctx, pod3, sig, state, tt.thirdPodCycle); hint != tt.wantThirdHint {
+				t.Fatalf("pod3 hint = %q, want %q", hint, tt.wantThirdHint)
+			}
+			if gotNil := batch.state == nil; gotNil != tt.wantStateNil {
+				t.Fatalf("batch.state == nil is %t, want %t", gotNil, tt.wantStateNil)
+			}
+
+			assertBatchCounters(t, testFwk.ProfileName(), tt.wantAttempts, tt.wantFlushes, 0)
+		})
 	}
 }
 
